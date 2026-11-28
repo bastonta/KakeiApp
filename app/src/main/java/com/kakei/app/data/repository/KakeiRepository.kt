@@ -2153,10 +2153,13 @@ class KakeiRepository(
     }
 
     /**
-     * Edits an existing record. The account is fixed after creation; the type may only flip
-     * between EXPENSE and INCOME on a non-transfer record ([type], null keeps it). For a transfer the edit goes through the debit leg: the
-     * credit leg follows it (same amount, or exactly [targetAmount] across currencies), and each
-     * leg's balance moves by the difference of its own effect, mirroring the server.
+     * Edits an existing record. Amounts and accounts read like the editor form: [amount] is what
+     * left [accountId], [targetAmount] what arrived on [transferTargetAccountId] (cross-currency
+     * transfers only); null accounts and [type] keep the stored ones. For a transfer the edit goes
+     * through the debit leg: the credit leg follows it (same amount, or exactly [targetAmount]
+     * across currencies), and each leg's balance moves by the difference of its own effect,
+     * mirroring the server. A new account, a switch to or from a transfer or a new counterpart
+     * rebuilds the record locally the way the server does (see [restructureRecord]).
      */
     fun updateRecord(
         record: TransactionDto,
@@ -2170,7 +2173,9 @@ class KakeiRepository(
         targetAmount: BigDecimal? = null,
         /** New booking timestamp (ISO instant); null keeps the current one. Moves both transfer legs. */
         bookingDateIso: String? = null,
-        type: String? = null
+        type: String? = null,
+        accountId: String? = null,
+        transferTargetAccountId: String? = null
     ) {
         val legs = if (record.transferPairId != null) {
             database.listItems<TransactionDto>(KakeiDatabase.COL_TRANSACTIONS)
@@ -2179,16 +2184,51 @@ class KakeiRepository(
         val debit = legs.firstOrNull { !it.isTransferCredit } ?: record
         val credit = legs.firstOrNull { it.isTransferCredit && it.id != debit.id }
 
+        val newType = type?.takeIf { it in setOf("EXPENSE", "INCOME", "TRANSFER") } ?: debit.type
+        // The server keeps a transfer leg's direction and turns an income into the receiving leg.
+        val ownIsCredit = newType == "TRANSFER" &&
+            if (debit.type == "TRANSFER") debit.isTransferCredit else debit.type == "INCOME"
+        val ownAccountId = (if (ownIsCredit) transferTargetAccountId else accountId) ?: debit.accountId
+        val otherLeg = legs.firstOrNull { it.id != debit.id }
+        val oldCounterId = otherLeg?.accountId ?: debit.transferTargetAccountId.takeIf { debit.type == "TRANSFER" }
+        val counterAccountId = if (newType == "TRANSFER") {
+            (if (ownIsCredit) accountId else transferTargetAccountId) ?: oldCounterId
+        } else null
+        if (ownAccountId != debit.accountId ||
+            (debit.type == "TRANSFER") != (newType == "TRANSFER") ||
+            counterAccountId != oldCounterId
+        ) {
+            restructureRecord(
+                record = debit,
+                otherLeg = otherLeg,
+                newType = newType,
+                ownIsCredit = ownIsCredit,
+                ownAccountId = ownAccountId,
+                counterAccountId = counterAccountId,
+                oldCounterId = oldCounterId,
+                sentAmount = amount,
+                receivedAmount = targetAmount,
+                categoryId = categoryId,
+                payee = payee,
+                note = note,
+                status = status,
+                splits = splits,
+                labelIds = labelIds,
+                bookingDateIso = bookingDateIso
+            )
+            return
+        }
+        // Only when the sending leg is not stored here: the form's amount is what was sent.
+        val ownAmount = if (debit.isTransferCredit) targetAmount ?: amount else amount
+
         val baseCurrency = _settingsState.value.profile.defaultCurrency
         val rates = _rateBook.value
         val now = Instant.now().toString()
-        val newAmount = amount.abs().setScale(4, RoundingMode.HALF_UP)
+        val newAmount = ownAmount.abs().setScale(4, RoundingMode.HALF_UP)
         val amountChanged = newAmount.compareTo(debit.amount) != 0
         val cleanPayee = payee?.trim()?.takeIf { it.isNotEmpty() }
         val cleanNote = note?.trim()?.takeIf { it.isNotEmpty() }
         val isTransfer = debit.type == "TRANSFER"
-        val newType = type?.takeIf { !isTransfer && debit.transferPairId == null && it in setOf("EXPENSE", "INCOME") }
-            ?: debit.type
         val newBookingDate = bookingDateIso?.takeIf {
             runCatching { Instant.parse(it) != Instant.parse(debit.bookingDate) }.getOrDefault(true)
         }
@@ -2274,6 +2314,170 @@ class KakeiRepository(
         enqueueMutation(
             entityType = "RECORD",
             entityId = debit.id,
+            operation = "UPDATE",
+            payloadJson = database.json.encodeToString(item),
+            expectedSyncRevision = item.expectedSyncRevision
+        )
+    }
+
+    /**
+     * Moves a record to another account and/or turns it into, or out of, a transfer, as the
+     * server does for the same PATCH: the record keeps its id, the other leg of a transfer is
+     * rewritten in place, created (with a local id the next pull replaces) or removed, the old
+     * balance effects are reverted and the new ones applied. Amounts read like the editor form:
+     * [sentAmount] left the sending account, [receivedAmount] reached the receiving one.
+     */
+    private fun restructureRecord(
+        record: TransactionDto,
+        otherLeg: TransactionDto?,
+        newType: String,
+        ownIsCredit: Boolean,
+        ownAccountId: String,
+        counterAccountId: String?,
+        oldCounterId: String?,
+        sentAmount: BigDecimal,
+        receivedAmount: BigDecimal?,
+        categoryId: String?,
+        payee: String?,
+        note: String?,
+        status: String,
+        splits: List<SplitDto>,
+        labelIds: List<String>,
+        bookingDateIso: String?
+    ) {
+        val accountsById = _accounts.value.associateBy { it.id }
+        val ownAccount = accountsById[ownAccountId] ?: return
+        val counterAccount = counterAccountId?.let { accountsById[it] ?: return }
+        val isTransfer = newType == "TRANSFER"
+        if (isTransfer && (counterAccount == null || counterAccount.id == ownAccount.id)) return
+
+        val baseCurrency = _settingsState.value.profile.defaultCurrency
+        val rates = _rateBook.value
+        val now = Instant.now().toString()
+        val scaled = { v: BigDecimal -> v.abs().setScale(4, RoundingMode.HALF_UP) }
+        val ownAmount = scaled(if (ownIsCredit && receivedAmount != null) receivedAmount else sentAmount)
+        val crossCurrency = counterAccount != null && !counterAccount.currency.equals(ownAccount.currency, ignoreCase = true)
+        val counterAmount: BigDecimal? = when {
+            counterAccount == null -> null
+            !crossCurrency -> ownAmount
+            ownIsCredit -> scaled(sentAmount)
+            receivedAmount != null && receivedAmount.signum() > 0 -> scaled(receivedAmount)
+            else -> rates.convert(ownAmount, ownAccount.currency, counterAccount.currency)?.let(scaled) ?: return
+        }
+        val cleanPayee = payee?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanNote = note?.trim()?.takeIf { it.isNotEmpty() }
+        val newBookingDate = bookingDateIso?.takeIf {
+            runCatching { Instant.parse(it) != Instant.parse(record.bookingDate) }.getOrDefault(true)
+        }
+        val bookingDate = newBookingDate ?: record.bookingDate
+        val pairId = if (isTransfer) record.transferPairId ?: UUID.randomUUID().toString() else null
+        // Only the receiving leg of a transfer goes without a dedup hash.
+        val hashFor = { acc: AccountDto, amt: BigDecimal, credit: Boolean ->
+            if (credit) null else HashDedupCalculator.computeTransactionHash(acc.id, amt, acc.currency, bookingDate, cleanPayee)
+        }
+        // Informational only (the server sends the authoritative value).
+        val converted = { amt: BigDecimal, cur: String ->
+            CurrencyFormatter.convert(amt, cur, baseCurrency, rates) ?: BigDecimal.ZERO
+        }
+
+        val updatedOwn = record.copy(
+            accountId = ownAccount.id,
+            currency = ownAccount.currency,
+            type = newType,
+            amount = ownAmount,
+            convertedAmount = converted(ownAmount, ownAccount.currency),
+            categoryId = if (isTransfer) null else categoryId ?: record.categoryId,
+            payee = cleanPayee,
+            note = cleanNote,
+            status = status,
+            needsReview = if (!isTransfer && categoryId != null) false else record.needsReview,
+            splits = if (isTransfer) emptyList() else splits,
+            labelIds = labelIds,
+            bookingDate = bookingDate,
+            transferPairId = pairId,
+            transferTargetAccountId = counterAccount?.id,
+            isTransferCredit = ownIsCredit,
+            hashDedup = hashFor(ownAccount, ownAmount, ownIsCredit),
+            updatedAt = now
+        )
+        val updatedOther = if (counterAccount != null && counterAmount != null && pairId != null) {
+            val otherIsCredit = !ownIsCredit
+            val base = otherLeg ?: updatedOwn.copy(
+                id = UUID.randomUUID().toString(),
+                note = if (otherIsCredit) "Transfer from ${ownAccount.name}" else cleanNote,
+                labelIds = emptyList(),
+                needsReview = false,
+                syncRevision = 1L,
+                createdAt = now
+            )
+            base.copy(
+                accountId = counterAccount.id,
+                currency = counterAccount.currency,
+                type = "TRANSFER",
+                amount = counterAmount,
+                convertedAmount = converted(counterAmount, counterAccount.currency),
+                categoryId = null,
+                splits = emptyList(),
+                payee = cleanPayee,
+                status = status,
+                bookingDate = bookingDate,
+                transferPairId = pairId,
+                transferTargetAccountId = ownAccount.id,
+                isTransferCredit = otherIsCredit,
+                hashDedup = hashFor(counterAccount, counterAmount, otherIsCredit),
+                updatedAt = now
+            )
+        } else null
+
+        database.runInTransaction {
+            // Fresh read per change: several of them may hit the same account.
+            fun adjust(accountId: String, delta: BigDecimal) {
+                if (delta.signum() == 0) return
+                val account = database.getItem<AccountDto>(KakeiDatabase.COL_ACCOUNTS, accountId) ?: return
+                val updatedAcc = account.copy(
+                    currentBalance = (account.currentBalance + delta).setScale(4, RoundingMode.HALF_UP),
+                    updatedAt = now
+                )
+                putDto(KakeiDatabase.COL_ACCOUNTS, updatedAcc.id, updatedAcc.name, updatedAcc)
+            }
+            adjust(record.accountId, balanceEffect(record).negate())
+            otherLeg?.let { adjust(it.accountId, balanceEffect(it).negate()) }
+            putDto(KakeiDatabase.COL_TRANSACTIONS, updatedOwn.id, updatedOwn.bookingDate, updatedOwn)
+            adjust(updatedOwn.accountId, balanceEffect(updatedOwn))
+            if (updatedOther != null) {
+                putDto(KakeiDatabase.COL_TRANSACTIONS, updatedOther.id, updatedOther.bookingDate, updatedOther)
+                adjust(updatedOther.accountId, balanceEffect(updatedOther))
+            } else if (otherLeg != null) {
+                database.deleteItem(KakeiDatabase.COL_TRANSACTIONS, otherLeg.id)
+            }
+        }
+        reloadFromLocalDatabase()
+
+        val hasPending = _pendingMutations.value.any { it.entityType == "RECORD" && it.entityId == record.id }
+        val item = UpdateRecordItem(
+            id = record.id,
+            categoryId = updatedOwn.categoryId.takeIf { it != record.categoryId },
+            amount = ownAmount.takeIf { it.compareTo(record.amount) != 0 },
+            bookingDate = newBookingDate,
+            // An empty string clears the field on the server; null leaves it unchanged.
+            payee = (cleanPayee ?: "").takeIf { cleanPayee != record.payee },
+            note = (cleanNote ?: "").takeIf { cleanNote != record.note },
+            status = status.takeIf { it != record.status },
+            needsReview = false.takeIf { record.needsReview && !updatedOwn.needsReview },
+            type = newType.takeIf { it != record.type },
+            accountId = ownAccount.id.takeIf { it != record.accountId },
+            transferTargetAccountId = counterAccount?.id?.takeIf { isTransfer && it != oldCounterId },
+            splits = if (!isTransfer && splits != record.splits) {
+                splits.map { SplitItemInput(it.categoryId, it.amount, it.note) }
+            } else null,
+            labelIds = labelIds.takeIf { it != record.labelIds },
+            // Always state the other leg across currencies so the server books what is shown here.
+            targetAmount = counterAmount.takeIf { crossCurrency },
+            expectedSyncRevision = record.syncRevision.takeIf { !hasPending }
+        )
+        enqueueMutation(
+            entityType = "RECORD",
+            entityId = record.id,
             operation = "UPDATE",
             payloadJson = database.json.encodeToString(item),
             expectedSyncRevision = item.expectedSyncRevision

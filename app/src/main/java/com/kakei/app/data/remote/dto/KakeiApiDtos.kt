@@ -584,8 +584,19 @@ data class UpdateRecordItem(
     val note: String? = null,
     val status: String? = null,
     val needsReview: Boolean? = null,
-    /** `EXPENSE` or `INCOME`: switches a non-transfer record between the two. */
+    /**
+     * `EXPENSE`, `INCOME` or `TRANSFER`. Turning a record into a transfer needs
+     * [transferTargetAccountId]; turning a transfer into anything else removes its other leg.
+     */
     val type: String? = null,
+    /** Moves the record to another account. */
+    val accountId: String? = null,
+    /**
+     * Transfers: the other leg's account, seen from this record. An incoming leg keeps
+     * receiving and an outgoing one keeps sending; an income turned into a transfer becomes
+     * the receiving leg, an expense the sending one.
+     */
+    val transferTargetAccountId: String? = null,
     val splits: List<SplitItemInput>? = null,
     val labelIds: List<String>? = null,
     /**

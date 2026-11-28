@@ -58,8 +58,9 @@ import java.util.UUID
  * - Details: payee autocomplete (filling in the payee's last category), note, booking date and
  *   time (now for a new record), labels, clearing status and splits
  *
- * With [initialRecord] the form is prefilled for editing; accounts stay fixed, and only an
- * expense / income may switch between the two (a transfer stays a transfer).
+ * With [initialRecord] the form is prefilled for editing. The type and the accounts may change
+ * too: a record can move to another account and turn into, or out of, a transfer. The form
+ * always reads "from account to target account", with the amount sent and the amount received.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -118,24 +119,40 @@ fun RecordEditorScreen(
             transactions.firstOrNull { it.transferPairId == pairId && it.isTransferCredit }
         }
     }
+    // Whether the edited record is the receiving leg once saved as [type]: a transfer leg keeps
+    // its direction, an income turns into the receiving leg and an expense into the sending one.
+    val editedIsCredit: (String) -> Boolean = { type ->
+        initialRecord != null && type == "TRANSFER" &&
+            if (initialRecord.type == "TRANSFER") initialRecord.isTransferCredit else initialRecord.type == "INCOME"
+    }
+    // Only reached when the sending leg is not stored locally: the form still reads from → to.
+    val initialSentLeg = remember(initialRecord) {
+        if (initialRecord?.type == "TRANSFER" && initialRecord.isTransferCredit) {
+            initialRecord.transferPairId?.let { pairId ->
+                transactions.firstOrNull { it.transferPairId == pairId && !it.isTransferCredit }
+            }
+        } else null
+    }
+    val editsCreditLeg = initialRecord?.type == "TRANSFER" && initialRecord.isTransferCredit
 
     var recordType by remember { mutableStateOf(initialRecord?.type ?: draft?.type ?: "EXPENSE") }
     var expression by remember {
         mutableStateOf(
-            (initialRecord?.amount ?: draft?.amount)?.abs()?.setScale(2, RoundingMode.HALF_UP)
+            (if (editsCreditLeg) initialSentLeg?.amount ?: initialRecord?.amount else initialRecord?.amount ?: draft?.amount)
+                ?.abs()?.setScale(2, RoundingMode.HALF_UP)
                 ?.stripTrailingZeros()?.toPlainString() ?: "0"
         )
     }
     var selectedAccountId by remember {
         mutableStateOf(
-            initialRecord?.accountId
+            (if (editsCreditLeg) initialRecord?.transferTargetAccountId else initialRecord?.accountId)
                 ?: draft?.accountId?.takeIf { id -> accounts.any { it.id == id } }
                 ?: accounts.firstOrNull()?.id.orEmpty()
         )
     }
     var targetAccountId by remember {
         mutableStateOf(
-            initialRecord?.transferTargetAccountId
+            (if (editsCreditLeg) initialRecord?.accountId else initialRecord?.transferTargetAccountId)
                 ?: accounts.drop(1).firstOrNull()?.id ?: accounts.firstOrNull()?.id.orEmpty()
         )
     }
@@ -176,7 +193,8 @@ fun RecordEditorScreen(
                 ?.stripTrailingZeros()?.toPlainString().orEmpty()
         )
     }
-    val initialReceived = initialCreditLeg?.takeIf { it.currency.equals(targetCurrency, ignoreCase = true) }
+    val initialReceived = (if (editsCreditLeg) initialRecord else initialCreditLeg)
+        ?.takeIf { it.currency.equals(targetCurrency, ignoreCase = true) }
         ?.amount?.setScale(2, RoundingMode.HALF_UP)?.stripTrailingZeros()?.toPlainString()
     var receivedInput by remember(currency, targetCurrency) { mutableStateOf(initialReceived.orEmpty()) }
     var receivedIsAnchor by remember(currency, targetCurrency) { mutableStateOf(initialReceived != null) }
@@ -206,8 +224,30 @@ fun RecordEditorScreen(
         else -> s.getString(R.string.save_expense)
     }
     val types = listOf("EXPENSE" to s.getString(R.string.expense_label), "INCOME" to s.getString(R.string.income_label), "TRANSFER" to s.getString(R.string.transfer_label))
-        // An existing expense / income may only flip between the two; a transfer keeps its type.
-        .filter { !editing || (initialRecord?.type != "TRANSFER" && it.first != "TRANSFER") }
+    // While editing, switching to or from a transfer keeps the record on its own account, which
+    // sits on the "to" side when the record is the receiving leg.
+    val changeType: (String) -> Unit = { next ->
+        if (editing) {
+            val own = if (editedIsCredit(recordType)) targetAccountId else selectedAccountId
+            val other = if (editedIsCredit(recordType)) selectedAccountId else targetAccountId
+            val counter = other.takeIf { it.isNotBlank() && it != own }
+                ?: accounts.firstOrNull { !it.isArchived && it.id != own }?.id.orEmpty()
+            if (editedIsCredit(next)) {
+                targetAccountId = own
+                selectedAccountId = counter
+            } else {
+                // The amount now is the record's own amount: what arrived, not what was sent.
+                if (editedIsCredit(recordType) && isCrossCurrency) {
+                    effectiveReceived?.takeIf { it > BigDecimal.ZERO }?.let {
+                        expression = it.stripTrailingZeros().toPlainString()
+                    }
+                }
+                selectedAccountId = own
+                targetAccountId = counter
+            }
+        }
+        recordType = next
+    }
 
     var page by remember { mutableStateOf(EditorPage.MAIN) }
     val frequentIds = remember(transactions, categories, recordType) {
@@ -484,14 +524,14 @@ fun RecordEditorScreen(
                             .padding(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        // Type Tabs: EXPENSE / INCOME / TRANSFER (an edit offers expense / income only)
+                        // Type Tabs: EXPENSE / INCOME / TRANSFER
                         if (types.size > 1) {
                             KakeiSegmented(
                                 options = types.map { it.second },
                                 selectedIndex = types.indexOfFirst { it.first == recordType },
                                 onSelect = { index ->
                                     HapticHelper.tick(context)
-                                    recordType = types[index].first
+                                    changeType(types[index].first)
                                 }
                             )
                         }
@@ -545,21 +585,25 @@ fun RecordEditorScreen(
                         ) {
                             AccountPickerField(
                                 caption = s.getString(R.string.account),
-                                accounts = if (editing) accounts else accounts.filter { !it.isArchived },
+                                // Archived accounts take no new records; the current one stays listed.
+                                accounts = accounts.filter {
+                                    (!it.isArchived || it.id == selectedAccountId) &&
+                                        (recordType != "TRANSFER" || it.id != targetAccountId)
+                                },
                                 selectedId = selectedAccountId,
                                 onSelect = { selectedAccountId = it },
-                                modifier = Modifier.weight(1f),
-                                enabled = !editing
+                                modifier = Modifier.weight(1f)
                             )
                             if (recordType == "TRANSFER") {
                                 AccountPickerField(
                                     caption = s.getString(R.string.target_account_label),
-                                    accounts = accounts.filter { (editing || !it.isArchived) && it.id != selectedAccountId },
+                                    accounts = accounts.filter {
+                                        (!it.isArchived || it.id == targetAccountId) && it.id != selectedAccountId
+                                    },
                                     selectedId = targetAccount?.id,
                                     onSelect = { targetAccountId = it },
                                     modifier = Modifier.weight(1f),
-                                    transferTarget = true,
-                                    enabled = !editing
+                                    transferTarget = true
                                 )
                             } else {
                                 val selectedCategory = categories.firstOrNull { it.id == selectedCategoryId }
@@ -711,11 +755,14 @@ fun RecordEditorScreen(
                         text = saveLabel,
                         icon = Icons.Outlined.Check,
                         color = accentColor,
-                        enabled = crossCurrencyReady && sentAmount > BigDecimal.ZERO,
+                        enabled = crossCurrencyReady && sentAmount > BigDecimal.ZERO &&
+                            (recordType != "TRANSFER" || targetAccount != null),
                         height = 58.dp,
                         onClick = {
                             val evaluated = evaluateExpression(expression)
-                            if (evaluated > BigDecimal.ZERO && selectedAccountId.isNotBlank() && crossCurrencyReady) {
+                            if (evaluated > BigDecimal.ZERO && selectedAccountId.isNotBlank() && crossCurrencyReady &&
+                                (recordType != "TRANSFER" || targetAccount != null)
+                            ) {
                                 val ruleCategory = selectedCategoryId
                                 if (offerRule && createRule && payee.isNotBlank() && ruleCategory != null && recordType != "TRANSFER") {
                                     onCreateRule?.invoke(payee.trim(), ruleCategory)

@@ -435,9 +435,11 @@ fun KakeiAppRoot(
                                     repository.createSmartRule(pattern = payee, matchType = "CONTAINS", categoryId = catId)
                                 },
                                 onDismiss = { editingRecord = null },
-                                onSave = { _, type, amt, catId, payee, note, status, _, splits, labelIds, targetAmount, bookingDateIso ->
+                                onSave = { accId, type, amt, catId, payee, note, status, targetAccId, splits, labelIds, targetAmount, bookingDateIso ->
                                     repository.updateRecord(
                                         record = target.record,
+                                        accountId = accId,
+                                        transferTargetAccountId = targetAccId,
                                         amount = amt,
                                         categoryId = catId,
                                         payee = payee,

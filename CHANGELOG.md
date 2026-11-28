@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Editing a record can move it to another account and turn it into, or out of, a transfer; balances and the other leg follow at once and sync with the server.
+
 ## [1.11.0] - 2026-11-15
 
 ### Added
