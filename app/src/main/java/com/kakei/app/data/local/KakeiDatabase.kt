@@ -74,13 +74,15 @@ data class PendingCaptureEntity(
     val currency: String,
     val merchant: String? = null,
     val bookingDate: String,
-    /** NO_AMOUNT | NO_ACCOUNT | CURRENCY_MISMATCH | NO_ORIGINAL (cancellation) | SERVER_REJECTED */
+    /** NO_AMOUNT | NO_ACCOUNT | CURRENCY_MISMATCH | NO_TARGET (transfer) | NO_ORIGINAL (cancellation) | SERVER_REJECTED */
     val reason: String,
     val createdAt: String,
     /** Account the alert resolved to (rule, sender mapping or default), prefilled when filing. */
     val accountId: String? = null,
     /** Category fixed by the push rule, prefilled when filing. */
-    val categoryId: String? = null
+    val categoryId: String? = null,
+    /** Receiving account of a transfer, prefilled when filing. */
+    val targetAccountId: String? = null
 )
 
 /**

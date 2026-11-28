@@ -48,6 +48,7 @@ internal fun pushOperationLabel(operationType: String): Int = when (operationTyp
     "INCOME" -> R.string.push_rule_income
     "CANCEL" -> R.string.push_rule_cancel_type
     "REFUND" -> R.string.push_rule_refund
+    "TRANSFER" -> R.string.push_rule_transfer
     else -> R.string.push_rule_expense
 }
 
@@ -298,6 +299,7 @@ private fun PushRuleEditorDialog(
     }
     var accountId by remember { mutableStateOf(initial.accountId) }
     var categoryId by remember { mutableStateOf(initial.categoryId) }
+    var targetAccountId by remember { mutableStateOf(initial.targetAccountId) }
     var testText by remember { mutableStateOf(samples.firstOrNull().orEmpty()) }
 
     val draft = initial.copy(
@@ -309,7 +311,8 @@ private fun PushRuleEditorDialog(
         fixedAmount = fixedAmount.trim().replace(" ", "").replace(",", ".").toBigDecimalOrNull()
             ?.takeIf { it.signum() > 0 && !PushRuleEngine.hasAmountGroup(pattern) },
         accountId = accountId,
-        categoryId = categoryId.takeIf { type != "CANCEL" }
+        categoryId = categoryId.takeIf { type != "CANCEL" && type != "TRANSFER" },
+        targetAccountId = targetAccountId.takeIf { type == "TRANSFER" }
     )
     val validation = PushRuleEngine.validate(pattern, type)
     val preview = if (validation == null && testText.isNotBlank()) {
@@ -386,6 +389,7 @@ private fun PushRuleEditorDialog(
                         when (type) {
                             "CANCEL" -> R.string.push_rule_cancel_help
                             "REFUND" -> R.string.push_rule_refund_help
+                            "TRANSFER" -> R.string.push_rule_transfer_help
                             else -> R.string.push_rule_type_help
                         }
                     ),
@@ -419,7 +423,24 @@ private fun PushRuleEditorDialog(
                         FilterChip(selected = accountId == acc.id, onClick = { accountId = acc.id }, label = { Text("${acc.name} (${acc.currency})") })
                     }
                 }
-                if (type != "CANCEL") {
+                if (type == "TRANSFER") {
+                    Text(s.getString(R.string.push_rule_target_account), style = MaterialTheme.typography.labelLarge)
+                    Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = targetAccountId == null,
+                            onClick = { targetAccountId = null },
+                            label = { Text(s.getString(R.string.push_rule_ask_later)) }
+                        )
+                        accounts.filter { it.id != accountId }.forEach { acc ->
+                            FilterChip(
+                                selected = targetAccountId == acc.id,
+                                onClick = { targetAccountId = acc.id },
+                                label = { Text("${acc.name} (${acc.currency})") }
+                            )
+                        }
+                    }
+                }
+                if (type != "CANCEL" && type != "TRANSFER") {
                     Text(s.getString(R.string.push_rule_category), style = MaterialTheme.typography.labelLarge)
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         FilterChip(selected = categoryId == null, onClick = { categoryId = null }, label = { Text(s.getString(R.string.push_rule_auto)) })
@@ -465,7 +486,10 @@ private fun PushRuleEditorDialog(
                         val p = preview.parsed
                         val amountText = p.amount?.let { CurrencyFormatter.format(it, p.currency) }
                             ?: s.getString(R.string.push_rule_amount_later)
-                        "${s.getString(pushOperationLabel(p.operationType))} · $amountText · ${p.merchant}" to true
+                        val balanceText = p.balance?.let {
+                            " · " + s.getString(R.string.push_rule_balance, CurrencyFormatter.format(it, p.balanceCurrency ?: p.currency))
+                        }.orEmpty()
+                        "${s.getString(pushOperationLabel(p.operationType))} · $amountText · ${p.merchant}$balanceText" to true
                     }
                     PushRuleResult.NoMatch -> s.getString(R.string.push_rule_no_match) to false
                     is PushRuleResult.Invalid -> s.getString(R.string.push_rule_err_amount) to false

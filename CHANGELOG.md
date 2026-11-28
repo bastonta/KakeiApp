@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Editing a record can move it to another account and turn it into, or out of, a transfer; balances and the other leg follow at once and sync with the server.
+- Push rules can read the balance left after an operation (`balance` and `balanceCurrency` groups). A purchase in another currency than its account, such as a dollar charge on a tenge card, then books at once at the amount the balance says the account lost, instead of waiting in the unprocessed list. If the result is more than 15% off the market rate, the alert still waits. If there is no rate to check against, the record is flagged for review.
+- Push rules can book transfers between your own accounts, with a receiving account chosen in the rule. Without one, the alert waits in the unprocessed list with the source account filled in.
+- Rule templates for Freedom purchases ("Покупка Boosty.to -1,55 $ Доступно 583,05 ₸"), Halyk card payments ("Оплата *3199 2 600 ₸ …") and Halyk transfers between cards. The Kaspi and Halyk templates now read the balance too.
 
 ## [1.11.0] - 2026-11-15
 

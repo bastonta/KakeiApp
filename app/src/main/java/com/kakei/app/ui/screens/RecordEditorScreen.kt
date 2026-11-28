@@ -153,6 +153,7 @@ fun RecordEditorScreen(
     var targetAccountId by remember {
         mutableStateOf(
             (if (editsCreditLeg) initialRecord?.accountId else initialRecord?.transferTargetAccountId)
+                ?: draft?.transferTargetAccountId?.takeIf { id -> accounts.any { it.id == id } }
                 ?: accounts.drop(1).firstOrNull()?.id ?: accounts.firstOrNull()?.id.orEmpty()
         )
     }

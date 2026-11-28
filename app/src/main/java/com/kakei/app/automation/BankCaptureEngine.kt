@@ -11,11 +11,18 @@ data class ParsedBankNotification(
     /** Null when the alert states no amount and its rule has no fixed one: the user enters it later. */
     val amount: BigDecimal?,
     val currency: String,
-    /** "EXPENSE" | "INCOME" | "CANCEL" (voids an earlier captured expense) | "REFUND" (money back, booked as income) */
+    /**
+     * "EXPENSE" | "INCOME" | "CANCEL" (voids an earlier captured expense) | "REFUND" (money back, booked as income)
+     * | "TRANSFER" (between the user's own accounts)
+     */
     val operationType: String,
     val merchant: String,
     val rawMessage: String,
-    val sourceChannel: String = "PUSH"
+    val sourceChannel: String = "PUSH",
+    /** Balance the alert reports after the operation, when its rule reads one. */
+    val balance: BigDecimal? = null,
+    /** Currency of [balance]; null when the rule does not read it (the account's own is assumed). */
+    val balanceCurrency: String? = null
 )
 
 /**

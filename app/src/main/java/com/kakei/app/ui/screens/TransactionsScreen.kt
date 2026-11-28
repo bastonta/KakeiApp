@@ -647,6 +647,7 @@ private fun captureRecordType(capture: PendingCaptureEntity): String =
 private fun captureReasonLabel(reason: String): Int = when (reason) {
     "NO_AMOUNT" -> R.string.capture_no_amount
     "CURRENCY_MISMATCH" -> R.string.capture_currency_mismatch
+    "NO_TARGET" -> R.string.capture_no_target
     "NO_ORIGINAL" -> R.string.capture_no_original
     "SERVER_REJECTED" -> R.string.capture_rejected
     else -> R.string.capture_no_account

@@ -237,6 +237,43 @@ class UnitTest {
             assertEquals("KZT", it.currency)
             assertEquals("За ведение счёта", it.merchant)
         }
+        // The balance left after the operation is read too: it converts foreign-currency purchases.
+        parse("Kaspi · Покупка", "Kaspi Gold\nПокупка: 1 360 ₸\nARAY MARKET\nДоступно: 104 906,23 ₸").let {
+            assertEquals(BigDecimal("104906.23"), it.balance)
+            assertEquals("KZT", it.balanceCurrency)
+        }
+        parse(
+            "Halyk · Списание",
+            "ONLINEBANK_HALYK\nСписание: 2,500.00 KZT. За ведение счёта. Доступно на счете KZ26***5701: 744,375.61 KZT"
+        ).let { assertEquals(BigDecimal("744375.61"), it.balance) }
+        parse("Freedom · Покупка", "Покупка Boosty.to\n-1,55 $\nДоступно 583,05 ₸\nСписано с SuperCard **3806").let {
+            assertEquals(BigDecimal("1.55"), it.amount)
+            assertEquals("USD", it.currency)
+            assertEquals("Boosty.to", it.merchant)
+            assertEquals(BigDecimal("583.05"), it.balance)
+            assertEquals("KZT", it.balanceCurrency)
+            assertEquals("EXPENSE", it.operationType)
+        }
+        parse(
+            "Halyk · Оплата",
+            "12:23 Оплата *3199 2 600 ₸ WL *Steam Purchase. Доступно: 2 629,61 ₸. Пользуйтесь Halyk+ и получайте повышенные бонусы. Проверьте свою категорию Halyk+"
+        ).let {
+            assertEquals(BigDecimal("2600.00"), it.amount)
+            assertEquals("KZT", it.currency)
+            assertEquals("WL *Steam Purchase", it.merchant)
+            assertEquals(BigDecimal("2629.61"), it.balance)
+        }
+        parse("Halyk · Оплата", "Оплата 12,99 USD NETFLIX.COM").let {
+            assertEquals(BigDecimal("12.99"), it.amount)
+            assertEquals("USD", it.currency)
+            assertEquals("NETFLIX.COM", it.merchant)
+            assertNull(it.balance)
+        }
+        parse("Halyk · Между картами", "Перевод между картами на сумму 5 000₸").let {
+            assertEquals(BigDecimal("5000.00"), it.amount)
+            assertEquals("KZT", it.currency)
+            assertEquals("TRANSFER", it.operationType)
+        }
 
         // The templates do not fire on each other's alerts or on the autopayment receipt.
         val rules = PushRuleTemplates.ALL.mapIndexed { i, t ->

@@ -40,6 +40,7 @@ import com.kakei.app.domain.calculators.ObligationSchedule
 import com.kakei.app.domain.calculators.PeriodStatistics
 import com.kakei.app.ui.theme.ThemeMode
 import java.math.BigDecimal
+import java.math.MathContext
 import java.math.RoundingMode
 import java.time.Instant
 import java.time.LocalDate
@@ -154,11 +155,19 @@ data class RecordDraft(
     val payee: String?,
     val note: String?,
     /** ISO instant of the alert; the record keeps it unless the user picks another. */
-    val bookingDate: String
+    val bookingDate: String,
+    /** Receiving account of a captured transfer, when its rule names one. */
+    val transferTargetAccountId: String? = null
 )
 
 /** Note prefix of auto-captured records ("[Auto-PUSH] …"); cancellations only void these. */
 private const val CAPTURE_NOTE_PREFIX = "[Auto-"
+
+/**
+ * How far a balance-derived conversion of a foreign-currency alert may stray from the market
+ * rate before it is distrusted (bank spreads and fees stay well within it).
+ */
+private val BALANCE_CONVERSION_TOLERANCE = BigDecimal("0.15")
 
 /** How far back a cancellation push looks for the expense it voids. */
 private const val CANCEL_LOOKBACK_DAYS = 30L
@@ -773,7 +782,7 @@ class KakeiRepository(
      */
     private fun wipeLocalUserData() {
         database.clearAll()
-        val rules = _settingsState.value.pushCaptureRules.map { it.copy(accountId = null, categoryId = null) }
+        val rules = _settingsState.value.pushCaptureRules.map { it.copy(accountId = null, categoryId = null, targetAccountId = null) }
         prefs.edit {
             remove("user_id")
             remove("user_email")
@@ -3209,7 +3218,8 @@ class KakeiRepository(
             parsed,
             sender = packageName,
             accountIdOverride = rule.accountId,
-            categoryIdOverride = rule.categoryId
+            categoryIdOverride = rule.categoryId,
+            targetAccountIdOverride = rule.targetAccountId
         )
     }
 
@@ -3224,15 +3234,18 @@ class KakeiRepository(
 
     /**
      * Books a parsed alert. The account is [accountIdOverride] (a push
-     * rule's), else the one mapped to [sender], else the default capture account. An alert
-     * without an amount, without an account or in another currency than its account is
-     * parked in [pendingCaptures] for the user to complete.
+     * rule's), else the one mapped to [sender], else the default capture account. An alert in
+     * another currency than its account books at the amount its reported balance says the
+     * account lost ([balanceConvertedAmount]). An alert without an amount, without an account,
+     * in another currency with no usable balance, or a transfer without a receiving account
+     * ([targetAccountIdOverride]) is parked in [pendingCaptures] for the user to complete.
      */
     private fun bookParsedAlert(
         parsed: ParsedBankNotification,
         sender: String?,
         accountIdOverride: String? = null,
-        categoryIdOverride: String? = null
+        categoryIdOverride: String? = null,
+        targetAccountIdOverride: String? = null
     ): TransactionDto? {
         val sourceChannel = parsed.sourceChannel
 
@@ -3244,11 +3257,27 @@ class KakeiRepository(
             ?: settings.captureDefaultAccountId?.let { usable[it] }
 
         val bookingDate = Instant.now().toString()
-        val amount = parsed.amount
+        val isTransfer = parsed.operationType == "TRANSFER"
+        val receiving = if (isTransfer) {
+            targetAccountIdOverride?.let { usable[it] }?.takeIf { it.id != targetAccount?.id }
+        } else {
+            null
+        }
+        val sameCurrency = targetAccount != null && targetAccount.currency.equals(parsed.currency, ignoreCase = true)
+        val converted = if (parsed.amount != null && targetAccount != null && !sameCurrency) {
+            balanceConvertedAmount(parsed, targetAccount)
+        } else {
+            null
+        }
+        val amount = if (sameCurrency) parsed.amount else converted?.amount
         val reason = when {
-            amount == null -> "NO_AMOUNT"
+            parsed.amount == null -> "NO_AMOUNT"
             targetAccount == null -> "NO_ACCOUNT"
-            !targetAccount.currency.equals(parsed.currency, ignoreCase = true) -> "CURRENCY_MISMATCH"
+            amount == null -> "CURRENCY_MISMATCH"
+            isTransfer && receiving == null -> "NO_TARGET"
+            // A transfer into another currency needs a rate to credit the receiving account.
+            receiving != null && targetAccount != null &&
+                _rateBook.value.rate(targetAccount.currency, receiving.currency) == null -> "CURRENCY_MISMATCH"
             else -> null
         }
         if (amount == null || targetAccount == null || reason != null) {
@@ -3258,34 +3287,71 @@ class KakeiRepository(
                 sender = senderKey,
                 rawText = parsed.rawMessage,
                 operationType = parsed.operationType,
-                amount = amount,
+                amount = parsed.amount,
                 currency = parsed.currency.uppercase(Locale.ROOT),
                 merchant = parsed.merchant.takeIf { it.isNotBlank() },
                 bookingDate = bookingDate,
                 reason = reason ?: "NO_ACCOUNT",
                 createdAt = bookingDate,
                 accountId = targetAccount?.id,
-                categoryId = categoryIdOverride
+                categoryId = categoryIdOverride.takeIf { !isTransfer },
+                targetAccountId = receiving?.id
             )
             putDto(KakeiDatabase.COL_PENDING_CAPTURES, capture.id, capture.createdAt, capture)
             _pendingCaptures.value = database.listItems(KakeiDatabase.COL_PENDING_CAPTURES, descending = true)
             return null
         }
 
-        val classification = classifyCapture(parsed.operationType, categoryIdOverride, parsed.merchant, parsed.rawMessage)
+        val classification = if (isTransfer) {
+            null
+        } else {
+            classifyCapture(parsed.operationType, categoryIdOverride, parsed.merchant, parsed.rawMessage)
+        }
 
         val result = createRecordDetailed(
             accountId = targetAccount.id,
             type = captureRecordType(parsed.operationType),
             amount = amount,
-            categoryId = classification.categoryId,
+            categoryId = classification?.categoryId,
             payee = parsed.merchant,
             note = captureNote(sourceChannel, parsed.rawMessage),
             status = "CLEARED",
-            needsReview = classification.needsReview,
+            transferTargetAccountId = receiving?.id,
+            // A conversion no market rate could confirm is left for the user to check.
+            needsReview = (classification?.needsReview ?: false) || converted?.unverified == true,
             bookingDateIso = bookingDate
         )
         return result.record?.takeIf { !result.duplicate }
+    }
+
+    /** Account-currency amount of a foreign-currency alert; [unverified] when no market rate backed it. */
+    private data class BalanceConversion(val amount: BigDecimal, val unverified: Boolean)
+
+    /**
+     * What a foreign-currency alert cost [account] in its own currency, read off the balance
+     * the alert reports after the operation: the account's balance before it minus the
+     * reported one (the reverse for money coming in). This is the bank's own conversion,
+     * fees included. Null when the alert reports no balance in the account's currency, the
+     * account is a credit or debt one (its "available" includes the limit), or the result
+     * is off the market rate by more than [BALANCE_CONVERSION_TOLERANCE] (the account's
+     * balance in Kakei has drifted from the bank's).
+     */
+    private fun balanceConvertedAmount(parsed: ParsedBankNotification, account: AccountDto): BalanceConversion? {
+        val amount = parsed.amount ?: return null
+        val balance = parsed.balance ?: return null
+        val balanceCurrency = parsed.balanceCurrency ?: account.currency
+        if (!balanceCurrency.equals(account.currency, ignoreCase = true)) return null
+        if (account.accountType.uppercase(Locale.ROOT) in setOf("CREDIT", "DEBT")) return null
+        val delta = when (parsed.operationType) {
+            "INCOME", "REFUND" -> balance - account.currentBalance
+            else -> account.currentBalance - balance
+        }.setScale(2, RoundingMode.HALF_UP)
+        if (delta.signum() <= 0) return null
+        val estimate = _rateBook.value.convert(amount, parsed.currency, account.currency)
+            ?.takeIf { it.signum() > 0 }
+            ?: return BalanceConversion(delta, unverified = true)
+        val deviation = (delta - estimate).abs().divide(estimate, MathContext.DECIMAL64)
+        return BalanceConversion(delta, unverified = false).takeIf { deviation <= BALANCE_CONVERSION_TOLERANCE }
     }
 
     /** Note of an auto-captured record: the alert itself, without balances and card numbers. */
@@ -3409,7 +3475,8 @@ class KakeiRepository(
             categoryId = classifyCapture(capture.operationType, capture.categoryId, capture.merchant, capture.rawText).categoryId,
             payee = capture.merchant,
             note = captureNote(capture.sourceChannel, capture.rawText),
-            bookingDate = capture.bookingDate
+            bookingDate = capture.bookingDate,
+            transferTargetAccountId = capture.targetAccountId?.takeIf { id -> id != account?.id && usable.any { it.id == id } }
         )
     }
 

@@ -521,6 +521,11 @@
     <string name="push_rule_refund">Возврат</string>
     <string name="push_rule_type_help">Уведомление записывается как новая операция.</string>
     <string name="push_rule_cancel_help">Ничего не записывает: удаляет последний автоматически записанный расход с той же суммой и валютой за 30 дней (на выбранном счёте, если он указан), в первую очередь тот, где получатель совпадает с группой merchant.</string>
+    <string name="push_rule_transfer">Перевод</string>
+    <string name="push_rule_transfer_help">Перевод между своими счетами: со счёта выше на счёт зачисления. Без счёта зачисления уведомление ждёт в списке необработанных.</string>
+    <string name="push_rule_target_account">Счёт зачисления</string>
+    <string name="push_rule_ask_later">Спросить</string>
+    <string name="push_rule_balance">остаток %1$s</string>
     <string name="push_rule_refund_help">Возврат средств: записывается как доход в категорию «Возвраты», если не выбрана другая.</string>
     <string name="push_cancel_applied">Покупка отменена по push: %1$s %2$s</string>
     <string name="push_rule_templates">Готовые шаблоны</string>
@@ -537,6 +542,7 @@
     <string name="capture_no_account">Нет счёта</string>
     <string name="capture_currency_mismatch">Другая валюта</string>
     <string name="capture_no_original">Нечего отменять</string>
+    <string name="capture_no_target">Выберите счёт зачисления</string>
     <string name="capture_rejected">Отклонено сервером</string>
     <string name="capture_fill_in">Заполнить</string>
     <plurals name="records_to_process">

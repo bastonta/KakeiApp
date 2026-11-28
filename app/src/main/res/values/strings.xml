@@ -513,6 +513,11 @@
     <string name="push_rule_refund">Refund</string>
     <string name="push_rule_type_help">The notification is booked as a new record.</string>
     <string name="push_rule_cancel_help">Books nothing: deletes the latest auto-captured expense with the same amount and currency from the last 30 days (in the chosen account, if any), preferring one whose payee matches the merchant group.</string>
+    <string name="push_rule_transfer">Transfer</string>
+    <string name="push_rule_transfer_help">A move between your own accounts: from the account above to the receiving one. Without a receiving account the alert waits in the unprocessed list.</string>
+    <string name="push_rule_target_account">Receiving account</string>
+    <string name="push_rule_ask_later">Ask</string>
+    <string name="push_rule_balance">balance %1$s</string>
     <string name="push_rule_refund_help">Money back: booked as income, in the Refunds category unless you pick another.</string>
     <string name="push_cancel_applied">Purchase cancelled by push: %1$s %2$s</string>
     <string name="push_rule_templates">Ready-made templates</string>
@@ -529,6 +534,7 @@
     <string name="capture_no_account">No account</string>
     <string name="capture_currency_mismatch">Other currency</string>
     <string name="capture_no_original">Nothing to cancel</string>
+    <string name="capture_no_target">Pick receiving account</string>
     <string name="capture_rejected">Rejected by server</string>
     <string name="capture_fill_in">Fill in</string>
     <plurals name="records_to_process">
